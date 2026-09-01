@@ -1,0 +1,9 @@
+node_modules
+dist
+coverage
+.firebase
+android/.gradle
+android/app/build
+android/app/src/main/assets
+package-lock.json
+docs/SPECIFICATION.md
