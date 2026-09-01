@@ -1,0 +1,2530 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function currentUid() {
+      return request.auth.uid;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function accountDeletionLockPath(uid) {
+      return /databases/$(database)/documents/accountDeletionLocks/$(uid);
+    }
+
+    function currentUserAllowsNormalWrites() {
+      return signedIn() && !exists(accountDeletionLockPath(currentUid()));
+    }
+
+    function currentUserHasDeletionLock() {
+      return signedIn()
+        && exists(accountDeletionLockPath(currentUid()))
+        && get(accountDeletionLockPath(currentUid())).data.state == 'deleting';
+    }
+
+    function hasRecentAuthentication() {
+      return signedIn()
+        && request.auth.token.auth_time is int
+        && request.auth.token.auth_time * 1000 <= request.time.toMillis() + 60000
+        && request.auth.token.auth_time * 1000 >= request.time.toMillis() - 600000;
+    }
+
+    function currentUserCanCleanup() {
+      return signedIn();
+    }
+
+    function listPath(listId) {
+      return /databases/$(database)/documents/lists/$(listId);
+    }
+
+    function memberPath(listId, uid) {
+      return /databases/$(database)/documents/lists/$(listId)/members/$(uid);
+    }
+
+    function invitationPath(invitationId) {
+      return /databases/$(database)/documents/invitations/$(invitationId);
+    }
+
+    function sessionPath(listId, sessionId) {
+      return /databases/$(database)/documents/lists/$(listId)/purchaseSessions/$(sessionId);
+    }
+
+    function itemPath(listId, itemId) {
+      return /databases/$(database)/documents/lists/$(listId)/items/$(itemId);
+    }
+
+    function listDuplicationOperationPath(uid, operationId) {
+      return /databases/$(database)/documents/users/$(uid)/listDuplications/$(operationId);
+    }
+
+    function sessionRecordPath(listId, sessionId, itemId) {
+      return /databases/$(database)/documents/lists/$(listId)/purchaseSessions/$(sessionId)/records/$(itemId);
+    }
+
+    function listExists(listId) {
+      return exists(listPath(listId));
+    }
+
+    function listDataAllowsNormalWrites(data) {
+      return data.deletedAt == null
+        && (!data.keys().hasAny(['purgeState']) || data.purgeState == 'none');
+    }
+
+    function listAllowsNormalWrites(listId) {
+      return listExists(listId)
+        && listDataAllowsNormalWrites(get(listPath(listId)).data);
+    }
+
+    function listAllowsNormalWritesAfter(listId) {
+      return existsAfter(listPath(listId))
+        && listDataAllowsNormalWrites(getAfter(listPath(listId)).data);
+    }
+
+    function listIsPurging(listId) {
+      return listExists(listId)
+        && get(listPath(listId)).data.deletedAt is timestamp
+        && get(listPath(listId)).data.purgeState == 'purging';
+    }
+
+    function listIsTombstoned(listId) {
+      return listExists(listId)
+        && get(listPath(listId)).data.deletedAt is timestamp;
+    }
+
+    function isListMember(listId) {
+      return signedIn()
+        && listExists(listId)
+        && exists(memberPath(listId, currentUid()));
+    }
+
+    function currentListRole(listId) {
+      return get(memberPath(listId, currentUid())).data.role;
+    }
+
+    function isListOwner(listId) {
+      return isListMember(listId) && currentListRole(listId) == 'owner';
+    }
+
+    function canEditListContent(listId) {
+      return isListMember(listId) && currentListRole(listId) in ['owner', 'editor'];
+    }
+
+    function canInitializeDuplicationTarget(listId) {
+      let operation = get(listDuplicationOperationPath(currentUid(), listId));
+      return signedIn()
+        && operation.data.ownerUid == currentUid()
+        && operation.data.targetListId == listId
+        && operation.data.state == 'initializing'
+        && (!listExists(listId)
+          || (resource.data.ownerUid == currentUid()
+            && resource.data.duplicationOperationId == listId
+            && resource.data.duplicationRequestHash == operation.data.requestHash));
+    }
+
+    function canInspectDuplicationTargetDuringAccountDeletion(listId) {
+      let operation = get(listDuplicationOperationPath(currentUid(), listId));
+      return currentUserHasDeletionLock()
+        && operation.data.ownerUid == currentUid()
+        && operation.data.targetListId == listId
+        && (!listExists(listId)
+          || (resource.data.ownerUid == currentUid()
+            && resource.data.duplicationOperationId == listId
+            && resource.data.duplicationRequestHash == operation.data.requestHash));
+    }
+
+    function canInitializeDuplicationOwner(listId, memberUid) {
+      let target = get(listPath(listId));
+      let operation = get(listDuplicationOperationPath(currentUid(), listId));
+      return signedIn()
+        && memberUid == currentUid()
+        && target.data.ownerUid == currentUid()
+        && target.data.duplicationOperationId == listId
+        && operation.data.ownerUid == currentUid()
+        && operation.data.targetListId == listId
+        && operation.data.state == 'initializing';
+    }
+
+    function isShortString(value, maxSize) {
+      return value is string && value.size() > 0 && value.size() <= maxSize;
+    }
+
+    function optionalString(data, field, maxSize) {
+      return !data.keys().hasAny([field])
+        || data[field] == null
+        || (data[field] is string && data[field].size() <= maxSize);
+    }
+
+    function optionalTimestamp(data, field) {
+      return !data.keys().hasAny([field])
+        || data[field] == null
+        || data[field] is timestamp;
+    }
+
+    function nullOrAbsent(data, field) {
+      return !data.keys().hasAny([field]) || data[field] == null;
+    }
+
+    function validStringList(values, maxCount, maxCombinedSize) {
+      return values is list
+        && values.size() <= maxCount
+        && values.join('').size() <= maxCombinedSize;
+    }
+
+    function validLink(link) {
+      return link is map
+        && link.keys().hasAll(['id', 'url'])
+        && link.keys().hasOnly(['id', 'label', 'url'])
+        && isShortString(link.id, 256)
+        && optionalString(link, 'label', 80)
+        && isShortString(link.url, 2048)
+        && link.url.matches('^https?://[^\\s]+$');
+    }
+
+    function validLinkAt(links, index) {
+      return links.size() <= index || validLink(links[index]);
+    }
+
+    function validLinks(links) {
+      return links is list
+        && links.size() <= 10
+        && validLinkAt(links, 0)
+        && validLinkAt(links, 1)
+        && validLinkAt(links, 2)
+        && validLinkAt(links, 3)
+        && validLinkAt(links, 4)
+        && validLinkAt(links, 5)
+        && validLinkAt(links, 6)
+        && validLinkAt(links, 7)
+        && validLinkAt(links, 8)
+        && validLinkAt(links, 9);
+    }
+
+    function optionalNonNegativeInt(data, field) {
+      return !data.keys().hasAny([field])
+        || data[field] == null
+        || (data[field] is int && data[field] >= 0);
+    }
+
+    function optionalPositiveNumber(data, field) {
+      return !data.keys().hasAny([field])
+        || data[field] == null
+        || (data[field] is number && data[field] > 0);
+    }
+
+    function validUnitReference(unit) {
+      return unit is map
+        && unit.keys().hasAll(['name', 'abbreviation'])
+        && unit.keys().hasOnly(['id', 'name', 'abbreviation'])
+        && isShortString(unit.name, 120)
+        && isShortString(unit.abbreviation, 20)
+        && optionalString(unit, 'id', 256);
+    }
+
+    function validListItemProductIdentity(data) {
+      return (data.catalogSource == null
+          && data.catalogItemId == null
+          && data.productKey.matches('^lineage:.+$'))
+        || (data.catalogSource == 'global'
+          && isShortString(data.catalogItemId, 256)
+          && data.productKey == 'global:' + data.catalogItemId)
+        || (data.catalogSource == 'personal'
+          && isShortString(data.catalogItemId, 256)
+          && data.productKey.matches('^personal:.{1,128}:[^:]{1,256}$'));
+    }
+
+    function validUserPreferences(preferences) {
+      return preferences is map
+        && preferences.keys().hasAll(['theme', 'completedItemsBehavior'])
+        && preferences.keys().hasOnly([
+          'theme',
+          'completedItemsBehavior',
+          'defaultSortMode'
+        ])
+        && preferences.theme in ['light', 'dark', 'system']
+        && preferences.completedItemsBehavior in [
+          'move_to_bottom',
+          'keep_position',
+          'collapse'
+        ]
+        && (!preferences.keys().hasAny(['defaultSortMode'])
+          || preferences.defaultSortMode in [
+            'category',
+            'alphabetical',
+            'created_at',
+            'priority',
+            'manual'
+          ]);
+    }
+
+    function validUserProfile(data, uid) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'emailNormalized',
+          'preferences',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'emailNormalized',
+          'phoneNumber',
+          'photoURL',
+          'preferences',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid == uid
+        && isShortString(data.displayName, 120)
+        && (data.email == null || isShortString(data.email, 320))
+        && (data.emailNormalized == null
+          || (isShortString(data.emailNormalized, 320)
+            && data.emailNormalized == data.emailNormalized.lower()))
+        && optionalString(data, 'phoneNumber', 32)
+        && optionalString(data, 'photoURL', 2048)
+        && validUserPreferences(data.preferences)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function validPersonalCleanupUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'archived',
+          'deletedAt',
+          'updatedAt'
+        ])
+        && request.resource.data.archived == true
+        && request.resource.data.deletedAt == request.time
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validPersonalCatalog(data, uid) {
+      return data.keys().hasAll([
+          'source',
+          'ownerUid',
+          'name',
+          'normalizedName',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'source',
+          'ownerUid',
+          'name',
+          'normalizedName',
+          'categoryId',
+          'defaultUnit',
+          'tags',
+          'basedOnGlobalItemId',
+          'aliases',
+          'searchTokens',
+          'searchPrefixes',
+          'favorite',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.source == 'personal'
+        && data.ownerUid == uid
+        && isShortString(data.name, 120)
+        && isShortString(data.normalizedName, 120)
+        && optionalString(data, 'categoryId', 256)
+        && (!data.keys().hasAny(['defaultUnit'])
+          || data.defaultUnit == null
+          || validUnitReference(data.defaultUnit))
+        && (!data.keys().hasAny(['tags'])
+          || validStringList(data.tags, 30, 3600))
+        && optionalString(data, 'basedOnGlobalItemId', 256)
+        && (!data.keys().hasAny(['aliases'])
+          || validStringList(data.aliases, 30, 3600))
+        && (!data.keys().hasAny(['searchTokens'])
+          || validStringList(data.searchTokens, 80, 9600))
+        && (!data.keys().hasAny(['searchPrefixes'])
+          || validStringList(data.searchPrefixes, 120, 14400))
+        && (!data.keys().hasAny(['favorite']) || data.favorite is bool)
+        && data.archived is bool
+        && (data.deletedAt == null || data.deletedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function validCategory(data, uid) {
+      return data.keys().hasAll([
+          'source',
+          'ownerUid',
+          'kind',
+          'name',
+          'normalizedName',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'source',
+          'ownerUid',
+          'kind',
+          'name',
+          'normalizedName',
+          'sortOrder',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.source == 'personal'
+        && data.ownerUid == uid
+        && data.kind in ['list', 'item']
+        && isShortString(data.name, 120)
+        && isShortString(data.normalizedName, 120)
+        && (!data.keys().hasAny(['sortOrder']) || data.sortOrder is number)
+        && data.archived is bool
+        && (data.deletedAt == null || data.deletedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function validUnit(data, uid) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'name',
+          'normalizedName',
+          'abbreviation',
+          'isCustom',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'name',
+          'normalizedName',
+          'abbreviation',
+          'isCustom',
+          'sortOrder',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid == uid
+        && isShortString(data.name, 120)
+        && isShortString(data.normalizedName, 120)
+        && isShortString(data.abbreviation, 20)
+        && data.isCustom == true
+        && (!data.keys().hasAny(['sortOrder']) || data.sortOrder is number)
+        && data.archived is bool
+        && (data.deletedAt == null || data.deletedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function validTag(data, uid) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'name',
+          'normalizedName',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'name',
+          'normalizedName',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid == uid
+        && isShortString(data.name, 120)
+        && isShortString(data.normalizedName, 120)
+        && data.archived is bool
+        && (data.deletedAt == null || data.deletedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function validStore(data, uid) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'name',
+          'normalizedName',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'name',
+          'normalizedName',
+          'notes',
+          'archived',
+          'deletedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid == uid
+        && isShortString(data.name, 120)
+        && isShortString(data.normalizedName, 120)
+        && optionalString(data, 'notes', 4000)
+        && data.archived is bool
+        && (data.deletedAt == null || data.deletedAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function validPersonalCreate(data, uid) {
+      return data.createdAt == request.time && data.updatedAt == request.time;
+    }
+
+    function validPersonalUpdate() {
+      return request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time;
+    }
+
+    function validListDuplicationOperation(data, uid, operationId) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'targetListId',
+          'sourceListId',
+          'requestHash',
+          'state',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerUid',
+          'targetListId',
+          'sourceListId',
+          'requestHash',
+          'state',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerUid == uid
+        && data.targetListId == operationId
+        && isShortString(data.sourceListId, 256)
+        && data.requestHash is string
+        && data.requestHash.matches('^[a-f0-9]{64}$')
+        && data.state in ['initializing', 'copying', 'ready']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{uid} {
+      allow get: if signedIn() && currentUid() == uid;
+      allow list: if false;
+      allow create: if signedIn()
+        && currentUid() == uid
+        && currentUserAllowsNormalWrites()
+        && validUserProfile(request.resource.data, uid)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if signedIn()
+        && currentUid() == uid
+        && currentUserAllowsNormalWrites()
+        && validUserProfile(request.resource.data, uid)
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'emailNormalized',
+          'phoneNumber',
+          'photoURL',
+          'preferences',
+          'updatedAt'
+        ]);
+      allow delete: if signedIn()
+        && currentUid() == uid
+        && currentUserHasDeletionLock();
+
+      match /personalCatalog/{itemId} {
+        allow read: if signedIn() && currentUid() == uid;
+        allow create: if currentUserAllowsNormalWrites()
+          && currentUid() == uid
+          && validPersonalCatalog(request.resource.data, uid)
+          && validPersonalCreate(request.resource.data, uid);
+        allow update: if currentUid() == uid
+          && validPersonalCatalog(request.resource.data, uid)
+          && request.resource.data.source == resource.data.source
+          && ((currentUserAllowsNormalWrites() && validPersonalUpdate())
+            || (currentUserHasDeletionLock() && validPersonalCleanupUpdate()));
+        allow delete: if currentUserCanCleanup()
+          && currentUid() == uid
+          && resource.data.deletedAt is timestamp;
+      }
+
+      match /categories/{categoryId} {
+        allow read: if signedIn() && currentUid() == uid;
+        allow create: if currentUserAllowsNormalWrites()
+          && currentUid() == uid
+          && validCategory(request.resource.data, uid)
+          && validPersonalCreate(request.resource.data, uid);
+        allow update: if currentUid() == uid
+          && validCategory(request.resource.data, uid)
+          && request.resource.data.source == resource.data.source
+          && request.resource.data.kind == resource.data.kind
+          && ((currentUserAllowsNormalWrites() && validPersonalUpdate())
+            || (currentUserHasDeletionLock() && validPersonalCleanupUpdate()));
+        allow delete: if currentUserCanCleanup()
+          && currentUid() == uid
+          && resource.data.deletedAt is timestamp;
+      }
+
+      match /units/{unitId} {
+        allow read: if signedIn() && currentUid() == uid;
+        allow create: if currentUserAllowsNormalWrites()
+          && currentUid() == uid
+          && validUnit(request.resource.data, uid)
+          && validPersonalCreate(request.resource.data, uid);
+        allow update: if currentUid() == uid
+          && validUnit(request.resource.data, uid)
+          && ((currentUserAllowsNormalWrites() && validPersonalUpdate())
+            || (currentUserHasDeletionLock() && validPersonalCleanupUpdate()));
+        allow delete: if currentUserCanCleanup()
+          && currentUid() == uid
+          && resource.data.deletedAt is timestamp;
+      }
+
+      match /stores/{storeId} {
+        allow read: if signedIn() && currentUid() == uid;
+        allow create: if currentUserAllowsNormalWrites()
+          && currentUid() == uid
+          && validStore(request.resource.data, uid)
+          && validPersonalCreate(request.resource.data, uid);
+        allow update: if currentUid() == uid
+          && validStore(request.resource.data, uid)
+          && ((currentUserAllowsNormalWrites() && validPersonalUpdate())
+            || (currentUserHasDeletionLock() && validPersonalCleanupUpdate()));
+        allow delete: if currentUserCanCleanup()
+          && currentUid() == uid
+          && resource.data.deletedAt is timestamp;
+      }
+
+      match /tags/{tagId} {
+        allow read: if signedIn() && currentUid() == uid;
+        allow create: if currentUserAllowsNormalWrites()
+          && currentUid() == uid
+          && validTag(request.resource.data, uid)
+          && validPersonalCreate(request.resource.data, uid);
+        allow update: if currentUid() == uid
+          && validTag(request.resource.data, uid)
+          && ((currentUserAllowsNormalWrites() && validPersonalUpdate())
+            || (currentUserHasDeletionLock() && validPersonalCleanupUpdate()));
+        allow delete: if currentUserCanCleanup()
+          && currentUid() == uid
+          && resource.data.deletedAt is timestamp;
+      }
+
+      match /listDuplications/{operationId} {
+        allow get: if signedIn() && currentUid() == uid;
+        allow list: if signedIn()
+          && currentUid() == uid
+          && resource.data.ownerUid == uid;
+        allow create: if currentUserAllowsNormalWrites()
+          && currentUid() == uid
+          && validListDuplicationOperation(request.resource.data, uid, operationId)
+          && !exists(listPath(operationId))
+          && isListMember(request.resource.data.sourceListId)
+          && listAllowsNormalWrites(request.resource.data.sourceListId)
+          && request.resource.data.state == 'initializing'
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time;
+        allow update: if currentUserAllowsNormalWrites()
+          && currentUid() == uid
+          && validListDuplicationOperation(request.resource.data, uid, operationId)
+          && request.resource.data.ownerUid == resource.data.ownerUid
+          && request.resource.data.targetListId == resource.data.targetListId
+          && request.resource.data.sourceListId == resource.data.sourceListId
+          && request.resource.data.requestHash == resource.data.requestHash
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'state',
+            'updatedAt'
+          ])
+          && ((resource.data.state == 'initializing'
+              && request.resource.data.state == 'copying')
+            || (resource.data.state == 'copying'
+              && request.resource.data.state == 'ready'))
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if currentUserCanCleanup()
+          && currentUid() == uid
+          && resource.data.ownerUid == uid
+          && resource.data.targetListId == operationId
+          && !existsAfter(listPath(resource.data.targetListId));
+      }
+
+      match /{unknownSubcollection}/{document=**} {
+        allow read, write: if false;
+      }
+    }
+
+    // A removable preflight freezes membership races before any data changes.
+    // Promotion to `deleting` is irreversible and becomes the permanent
+    // tombstone that prevents a still-valid Auth credential from recreating
+    // data after cleanup starts.
+    match /accountDeletionLocks/{uid} {
+      allow get: if signedIn() && currentUid() == uid;
+      allow list: if false;
+      allow create: if hasRecentAuthentication()
+        && currentUid() == uid
+        && exists(userPath(uid))
+        && request.resource.data.keys().hasAll(['uid', 'state', 'createdAt'])
+        && request.resource.data.keys().hasOnly(['uid', 'state', 'createdAt'])
+        && request.resource.data.uid == uid
+        && request.resource.data.state == 'preflight'
+        && request.resource.data.createdAt == request.time;
+      allow update: if hasRecentAuthentication()
+        && currentUid() == uid
+        && resource.data.uid == uid
+        && resource.data.state == 'preflight'
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.state == 'deleting'
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state']);
+      allow delete: if signedIn()
+        && currentUid() == uid
+        && resource.data.uid == uid
+        && resource.data.state == 'preflight';
+    }
+
+    // Collection-group discovery needs an explicit recursive matcher. The
+    // query must constrain the authoritative `uid` field to the current user.
+    match /{path=**}/members/{memberUid} {
+      allow list: if signedIn() && resource.data.uid == currentUid();
+    }
+
+    match /globalCatalog/{itemId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /globalCategories/{categoryId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /globalTemplates/{templateId} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    function hasDuplicationMetadata(data) {
+      return data.keys().hasAny([
+        'duplicationOperationId',
+        'duplicationRequestHash',
+        'duplicationSourceListId',
+        'duplicationState',
+        'duplicationExpectedItemCount',
+        'duplicationItemsCopied',
+        'duplicationExpectedMemberCount',
+        'duplicationMembersCopied'
+      ]);
+    }
+
+    function validDuplicationMetadata(data) {
+      return !hasDuplicationMetadata(data)
+        || (data.keys().hasAll([
+            'duplicationOperationId',
+            'duplicationRequestHash',
+            'duplicationSourceListId',
+            'duplicationState',
+            'duplicationExpectedItemCount',
+            'duplicationItemsCopied',
+            'duplicationExpectedMemberCount',
+            'duplicationMembersCopied'
+          ])
+          && isShortString(data.duplicationOperationId, 256)
+          && data.duplicationRequestHash is string
+          && data.duplicationRequestHash.matches('^[a-f0-9]{64}$')
+          && isShortString(data.duplicationSourceListId, 256)
+          && data.duplicationState in ['copying', 'ready']
+          && data.duplicationExpectedItemCount is int
+          && data.duplicationExpectedItemCount >= 0
+          && data.duplicationItemsCopied is int
+          && data.duplicationItemsCopied >= 0
+          && data.duplicationItemsCopied <= data.duplicationExpectedItemCount
+          && data.duplicationExpectedMemberCount is int
+          && data.duplicationExpectedMemberCount >= 0
+          && data.duplicationMembersCopied is int
+          && data.duplicationMembersCopied >= 0
+          && data.duplicationMembersCopied <= data.duplicationExpectedMemberCount
+          && (data.duplicationState != 'ready'
+            || (data.duplicationItemsCopied == data.duplicationExpectedItemCount
+              && data.duplicationMembersCopied == data.duplicationExpectedMemberCount)));
+    }
+
+    function validList(data) {
+      return data.keys().hasAll([
+          'name',
+          'normalizedName',
+          'type',
+          'ownerUid',
+          'status',
+          'sortMode',
+          'completedItemsBehavior',
+          'activePurchaseSessionId',
+          'deletedAt',
+          'createdBy',
+          'createdAt',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'name',
+          'normalizedName',
+          'searchTokens',
+          'searchPrefixes',
+          'description',
+          'type',
+          'categoryId',
+          'categoryNameSnapshot',
+          'ownerUid',
+          'status',
+          'budgetCents',
+          'sortMode',
+          'completedItemsBehavior',
+          'activePurchaseSessionId',
+          'deletedAt',
+          'purgeAfter',
+          'purgeState',
+          'itemCount',
+          'completedItemCount',
+          'estimatedTotalCents',
+          'paidTotalCents',
+          'summaryMutationItemId',
+          'duplicationOperationId',
+          'duplicationRequestHash',
+          'duplicationSourceListId',
+          'duplicationState',
+          'duplicationExpectedItemCount',
+          'duplicationItemsCopied',
+          'duplicationExpectedMemberCount',
+          'duplicationMembersCopied',
+          'createdBy',
+          'createdAt',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && isShortString(data.name, 120)
+        && isShortString(data.normalizedName, 120)
+        && (!data.keys().hasAny(['searchTokens'])
+          || validStringList(data.searchTokens, 80, 9600))
+        && (!data.keys().hasAny(['searchPrefixes'])
+          || validStringList(data.searchPrefixes, 120, 14400))
+        && optionalString(data, 'description', 2000)
+        && data.type in ['shopping', 'wishlist', 'gift', 'home', 'generic']
+        && optionalString(data, 'categoryId', 256)
+        && optionalString(data, 'categoryNameSnapshot', 120)
+        && data.status in ['active', 'completed', 'archived']
+        && optionalNonNegativeInt(data, 'budgetCents')
+        && data.sortMode in [
+          'category',
+          'alphabetical',
+          'created_at',
+          'priority',
+          'manual'
+        ]
+        && data.completedItemsBehavior in [
+          'move_to_bottom',
+          'keep_position',
+          'collapse'
+        ]
+        && (data.activePurchaseSessionId == null
+          || isShortString(data.activePurchaseSessionId, 256))
+        && (data.deletedAt == null || data.deletedAt is timestamp)
+        && optionalTimestamp(data, 'purgeAfter')
+        && (!data.keys().hasAny(['purgeState'])
+          || data.purgeState in ['none', 'purging', 'ready'])
+        && optionalNonNegativeInt(data, 'itemCount')
+        && optionalNonNegativeInt(data, 'completedItemCount')
+        && optionalNonNegativeInt(data, 'estimatedTotalCents')
+        && optionalNonNegativeInt(data, 'paidTotalCents')
+        && optionalString(data, 'summaryMutationItemId', 256)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function validListCreate(listId) {
+      return validList(request.resource.data)
+        && validDuplicationMetadata(request.resource.data)
+        && request.resource.data.ownerUid == currentUid()
+        && request.resource.data.createdBy == currentUid()
+        && request.resource.data.updatedBy == currentUid()
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.status == 'active'
+        && request.resource.data.activePurchaseSessionId == null
+        && request.resource.data.deletedAt == null
+        && ((hasDuplicationMetadata(request.resource.data)
+          && request.resource.data.duplicationOperationId == listId
+            && request.resource.data.duplicationState == 'copying'
+            && request.resource.data.duplicationItemsCopied == 0
+            && request.resource.data.duplicationMembersCopied == 0
+            && request.resource.data.itemCount == 0
+            && request.resource.data.completedItemCount == 0
+            && request.resource.data.estimatedTotalCents == 0
+            && request.resource.data.paidTotalCents == 0
+            && getAfter(listDuplicationOperationPath(currentUid(), listId))
+              .data.targetListId == listId
+            && getAfter(listDuplicationOperationPath(currentUid(), listId))
+              .data.requestHash == request.resource.data.duplicationRequestHash
+            && getAfter(listDuplicationOperationPath(currentUid(), listId))
+              .data.sourceListId == request.resource.data.duplicationSourceListId
+            && getAfter(listDuplicationOperationPath(currentUid(), listId))
+              .data.state == 'initializing')
+          || (!hasDuplicationMetadata(request.resource.data)
+            && getAfter(memberPath(listId, currentUid())).data.uid == currentUid()
+            && getAfter(memberPath(listId, currentUid())).data.role == 'owner'));
+    }
+
+    function validSoftDeleteTransition() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['deletedAt'])
+        || (resource.data.deletedAt == null
+          && request.resource.data.deletedAt == request.time)
+        || (resource.data.deletedAt is timestamp
+          && request.resource.data.deletedAt == null);
+    }
+
+    function validSessionPointerTransition(listId) {
+      return request.resource.data.activePurchaseSessionId == resource.data.activePurchaseSessionId
+        || (resource.data.activePurchaseSessionId == null
+          && request.resource.data.activePurchaseSessionId is string
+          && getAfter(sessionPath(
+            listId,
+            request.resource.data.activePurchaseSessionId
+          )).data.status == 'active')
+        || (resource.data.activePurchaseSessionId is string
+          && request.resource.data.activePurchaseSessionId == null
+          && getAfter(sessionPath(
+            listId,
+            resource.data.activePurchaseSessionId
+          )).data.status in ['completed', 'cancelled']);
+    }
+
+    function validEditorSessionPointerUpdate(listId) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'activePurchaseSessionId',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && request.resource.data.updatedBy == currentUid()
+        && request.resource.data.updatedAt == request.time
+        && validSessionPointerTransition(listId);
+    }
+
+    function validEditorAggregateUpdate(listId) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'itemCount',
+          'completedItemCount',
+          'estimatedTotalCents',
+          'paidTotalCents',
+          'summaryMutationItemId',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && request.resource.data.updatedBy == currentUid()
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.itemCount is int
+        && request.resource.data.itemCount >= 0
+        && request.resource.data.completedItemCount is int
+        && request.resource.data.completedItemCount >= 0
+        && request.resource.data.estimatedTotalCents is int
+        && request.resource.data.estimatedTotalCents >= 0
+        && request.resource.data.paidTotalCents is int
+        && request.resource.data.paidTotalCents >= 0
+        && isShortString(request.resource.data.summaryMutationItemId, 256);
+    }
+
+    function validListUpdate(listId) {
+      return validList(request.resource.data)
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.type == resource.data.type
+        && request.resource.data.createdBy == resource.data.createdBy
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedBy == currentUid()
+        && request.resource.data.updatedAt == request.time
+        && validSoftDeleteTransition()
+        && validPurgeStateTransition()
+        && validDuplicationTransition()
+        && validActivePurchaseSessionListUpdate(listId)
+        && validSessionPointerTransition(listId);
+    }
+
+    function validDuplicationMaterializationUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return hasDuplicationMetadata(resource.data)
+        && resource.data.duplicationState == 'copying'
+        && ((hasDuplicationMetadata(request.resource.data)
+          && changed.hasOnly([
+            'duplicationState',
+            'duplicationItemsCopied',
+            'duplicationMembersCopied',
+            'itemCount',
+            'completedItemCount',
+            'estimatedTotalCents',
+            'paidTotalCents',
+            'summaryMutationItemId',
+            'updatedBy',
+            'updatedAt'
+          ])
+          && request.resource.data.updatedBy == currentUid()
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.duplicationState == 'copying'
+          && request.resource.data.duplicationItemsCopied is int
+          && request.resource.data.duplicationItemsCopied
+            >= resource.data.duplicationItemsCopied
+          && request.resource.data.duplicationItemsCopied
+            <= resource.data.duplicationExpectedItemCount
+          && request.resource.data.duplicationMembersCopied is int
+          && request.resource.data.duplicationMembersCopied
+            >= resource.data.duplicationMembersCopied
+          && request.resource.data.duplicationMembersCopied
+            <= resource.data.duplicationExpectedMemberCount
+          && request.resource.data.itemCount
+            == request.resource.data.duplicationItemsCopied
+          && request.resource.data.completedItemCount == 0
+          && request.resource.data.estimatedTotalCents is int
+          && request.resource.data.estimatedTotalCents >= 0
+          && request.resource.data.paidTotalCents == 0
+          && request.resource.data.summaryMutationItemId == null)
+        || (!hasDuplicationMetadata(request.resource.data)
+          && changed.hasOnly([
+            'duplicationOperationId',
+            'duplicationRequestHash',
+            'duplicationSourceListId',
+            'duplicationState',
+            'duplicationExpectedItemCount',
+            'duplicationItemsCopied',
+            'duplicationExpectedMemberCount',
+            'duplicationMembersCopied',
+            'itemCount',
+            'completedItemCount',
+            'estimatedTotalCents',
+            'paidTotalCents',
+            'summaryMutationItemId',
+            'updatedBy',
+            'updatedAt'
+          ])
+          && resource.data.duplicationItemsCopied
+            == resource.data.duplicationExpectedItemCount
+          && resource.data.duplicationMembersCopied
+            == resource.data.duplicationExpectedMemberCount
+          && request.resource.data.itemCount
+            == resource.data.duplicationExpectedItemCount
+          && request.resource.data.completedItemCount == 0
+          && request.resource.data.estimatedTotalCents is int
+          && request.resource.data.estimatedTotalCents >= 0
+          && request.resource.data.paidTotalCents == 0
+          && request.resource.data.summaryMutationItemId == null
+          && request.resource.data.updatedBy == currentUid()
+          && request.resource.data.updatedAt == request.time
+          && getAfter(listDuplicationOperationPath(
+            resource.data.ownerUid,
+            resource.data.duplicationOperationId
+          )).data.state == 'ready'));
+    }
+
+    function validDuplicationTransition() {
+      return (!hasDuplicationMetadata(resource.data)
+          && !hasDuplicationMetadata(request.resource.data))
+        || (hasDuplicationMetadata(resource.data)
+          && hasDuplicationMetadata(request.resource.data)
+          && request.resource.data.duplicationOperationId
+            == resource.data.duplicationOperationId
+          && request.resource.data.duplicationRequestHash
+            == resource.data.duplicationRequestHash
+          && request.resource.data.duplicationSourceListId
+            == resource.data.duplicationSourceListId
+          && request.resource.data.duplicationExpectedItemCount
+            == resource.data.duplicationExpectedItemCount
+          && request.resource.data.duplicationExpectedMemberCount
+            == resource.data.duplicationExpectedMemberCount
+          && request.resource.data.duplicationItemsCopied
+            >= resource.data.duplicationItemsCopied
+          && request.resource.data.duplicationMembersCopied
+            >= resource.data.duplicationMembersCopied
+          && (request.resource.data.duplicationState != 'ready'
+            || getAfter(listDuplicationOperationPath(
+              request.resource.data.ownerUid,
+              request.resource.data.duplicationOperationId
+            )).data.state == 'ready')
+          && ((resource.data.duplicationState == 'copying'
+              && request.resource.data.duplicationState in ['copying', 'ready'])
+            || (resource.data.duplicationState == 'ready'
+              && request.resource.data.duplicationState == 'ready'
+              && request.resource.data.duplicationItemsCopied
+                == resource.data.duplicationItemsCopied
+              && request.resource.data.duplicationMembersCopied
+                == resource.data.duplicationMembersCopied)));
+    }
+
+    function validActivePurchaseSessionListUpdate(listId) {
+      let activeSessionId = resource.data.activePurchaseSessionId;
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return activeSessionId == null
+        || changed.hasOnly([
+          'activePurchaseSessionId',
+          'itemCount',
+          'completedItemCount',
+          'estimatedTotalCents',
+          'paidTotalCents',
+          'summaryMutationItemId',
+          'updatedBy',
+          'updatedAt'
+        ])
+        || (resource.data.status == 'active'
+          && request.resource.data.status == 'completed'
+          && request.resource.data.activePurchaseSessionId == null
+          && changed.hasOnly([
+            'activePurchaseSessionId',
+            'status',
+            'updatedBy',
+            'updatedAt'
+          ])
+          && getAfter(sessionPath(listId, activeSessionId)).data.status == 'completed')
+        || (currentUserHasDeletionLock()
+          && resource.data.deletedAt == null
+          && request.resource.data.deletedAt == request.time
+          && request.resource.data.purgeAfter is timestamp
+          && request.resource.data.purgeState == 'none'
+          && request.resource.data.activePurchaseSessionId == null
+          && changed.hasOnly([
+            'activePurchaseSessionId',
+            'deletedAt',
+            'purgeAfter',
+            'purgeState',
+            'updatedBy',
+            'updatedAt'
+          ])
+          && getAfter(sessionPath(listId, activeSessionId)).data.status == 'cancelled'
+          && getAfter(sessionPath(listId, activeSessionId)).data.finalizationState == 'none');
+    }
+
+    function validPurgeStateTransition() {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(['purgeState'])
+        || (!resource.data.keys().hasAny(['purgeState'])
+          && request.resource.data.purgeState == 'none'
+          && request.resource.data.deletedAt is timestamp)
+        || ((!resource.data.keys().hasAny(['purgeState'])
+            || resource.data.purgeState == 'none')
+          && request.resource.data.purgeState == 'purging'
+          && request.resource.data.deletedAt is timestamp)
+        || (resource.data.purgeState == 'purging'
+          && request.resource.data.purgeState == 'ready'
+          && request.resource.data.deletedAt is timestamp);
+    }
+
+    function validListSoftDeleteLockTransition() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return listDataAllowsNormalWrites(resource.data)
+        && request.resource.data.deletedAt == request.time
+        && request.resource.data.purgeAfter is timestamp
+        && request.resource.data.purgeState == 'none'
+        && changed.hasAny(['deletedAt'])
+        && changed.hasOnly([
+          'deletedAt',
+          'purgeAfter',
+          'purgeState',
+          'updatedBy',
+          'updatedAt'
+        ]);
+    }
+
+    function validListRestoreLockTransition() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return resource.data.deletedAt is timestamp
+        && (!resource.data.keys().hasAny(['purgeState']) || resource.data.purgeState == 'none')
+        && listDataAllowsNormalWrites(request.resource.data)
+        && request.resource.data.purgeAfter == null
+        && changed.hasAny(['deletedAt'])
+        && changed.hasOnly([
+          'deletedAt',
+          'purgeAfter',
+          'purgeState',
+          'updatedBy',
+          'updatedAt'
+        ]);
+    }
+
+    function validTombstonedListCleanupUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return resource.data.deletedAt is timestamp
+        && request.resource.data.deletedAt == resource.data.deletedAt
+        && ((changed.hasAny(['activePurchaseSessionId'])
+            && request.resource.data.activePurchaseSessionId == null
+            && changed.hasOnly([
+              'activePurchaseSessionId',
+              'updatedBy',
+              'updatedAt'
+            ]))
+          || (changed.hasAny(['purgeState'])
+            && changed.hasOnly(['purgeState', 'updatedBy', 'updatedAt'])
+            && ((resource.data.purgeState == 'none'
+                && request.resource.data.purgeState == 'purging')
+              || (resource.data.purgeState == 'purging'
+                && request.resource.data.purgeState == 'ready'))));
+    }
+
+    function validListLifecycleUpdate() {
+      return (listDataAllowsNormalWrites(resource.data)
+          && listDataAllowsNormalWrites(request.resource.data))
+        || validListSoftDeleteLockTransition()
+        || validListRestoreLockTransition()
+        || validTombstonedListCleanupUpdate();
+    }
+
+    function validDeletionLockedListCleanupUpdate(listId) {
+      return request.resource.data.updatedBy == currentUid()
+        && request.resource.data.updatedAt == request.time
+        && (validListSoftDeleteLockTransition()
+          || validDeletionLockedListPreparationUpdate(listId)
+          || validTombstonedListCleanupUpdate());
+    }
+
+    function validDeletionLockedListPreparationUpdate(listId) {
+      let activeSessionId = resource.data.activePurchaseSessionId;
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      return currentUserHasDeletionLock()
+        && listDataAllowsNormalWrites(resource.data)
+        && activeSessionId is string
+        && request.resource.data.activePurchaseSessionId == null
+        && request.resource.data.deletedAt == request.time
+        && request.resource.data.purgeAfter is timestamp
+        && request.resource.data.purgeState == 'none'
+        && changed.hasOnly([
+          'activePurchaseSessionId',
+          'deletedAt',
+          'purgeAfter',
+          'purgeState',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && getAfter(sessionPath(listId, activeSessionId)).data.status == 'cancelled'
+        && getAfter(sessionPath(listId, activeSessionId)).data.finalizationState == 'none';
+    }
+
+    match /lists/{listId} {
+      allow get: if isListMember(listId)
+        || canInitializeDuplicationTarget(listId)
+        || canInspectDuplicationTargetDuringAccountDeletion(listId)
+        || (signedIn()
+          && !listExists(listId)
+          && exists(memberPath(listId, currentUid())));
+      allow list: if false;
+      allow create: if currentUserAllowsNormalWrites() && validListCreate(listId);
+      allow update: if signedIn()
+        && ((currentListRole(listId) == 'owner'
+            && ((currentUserAllowsNormalWrites()
+                && validListLifecycleUpdate()
+                && (validDuplicationMaterializationUpdate()
+                  || validListUpdate(listId)))
+              || (currentUserHasDeletionLock()
+                && validDeletionLockedListCleanupUpdate(listId))))
+          || (currentListRole(listId) == 'editor'
+            && currentUserAllowsNormalWrites()
+            && listDataAllowsNormalWrites(resource.data)
+            && listDataAllowsNormalWrites(request.resource.data)
+            && (validEditorSessionPointerUpdate(listId)
+              || validEditorAggregateUpdate(listId))));
+      allow delete: if currentUserCanCleanup()
+        && isListOwner(listId)
+        && resource.data.deletedAt is timestamp
+        && resource.data.purgeState == 'ready'
+        && !existsAfter(memberPath(listId, resource.data.ownerUid));
+
+      match /members/{memberUid} {
+        allow get: if isListMember(listId)
+          || canInitializeDuplicationOwner(listId, memberUid);
+        allow list: if isListMember(listId)
+          || (signedIn() && resource.data.uid == currentUid());
+        allow create: if (currentUserAllowsNormalWrites()
+            && listAllowsNormalWritesAfter(listId)
+            && (validInitialOwnerMember(listId, memberUid)
+              || validOwnerAddedMember(listId, memberUid)
+              || validAcceptedInvitationMember(listId, memberUid)))
+          || (currentUserHasDeletionLock()
+            && listAllowsNormalWritesAfter(listId)
+            && canInitializeDuplicationOwner(listId, memberUid)
+            && validInitialOwnerMember(listId, memberUid));
+        allow update: if currentUserAllowsNormalWrites()
+          && listAllowsNormalWrites(listId)
+          && isListOwner(listId)
+          && memberUid != get(listPath(listId)).data.ownerUid
+          && validMember(request.resource.data, memberUid)
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.role in ['editor', 'viewer']
+          && request.resource.data.joinedAt == resource.data.joinedAt
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role']);
+        allow delete: if currentUserCanCleanup()
+          && ((resource.data.role in ['editor', 'viewer']
+              && ((memberUid == currentUid()
+                  && resource.data.uid == currentUid()
+                  && (currentUserHasDeletionLock()
+                    || !listExists(listId)
+                    || listAllowsNormalWrites(listId)))
+                || (isListOwner(listId)
+                  && ((currentUserAllowsNormalWrites()
+                      && listAllowsNormalWrites(listId))
+                    || listIsPurging(listId)))))
+            || (isListOwner(listId)
+              && memberUid == get(listPath(listId)).data.ownerUid
+              && resource.data.role == 'owner'
+              && get(listPath(listId)).data.deletedAt is timestamp
+              && !existsAfter(listPath(listId))));
+      }
+
+      match /items/{itemId} {
+        allow read: if isListMember(listId);
+        allow create: if currentUserAllowsNormalWrites()
+          && listAllowsNormalWrites(listId)
+          && canEditListContent(listId)
+          && listItemsAreMutable(listId)
+          && validListItem(request.resource.data, listId)
+          && request.resource.data.createdBy == currentUid()
+          && request.resource.data.updatedBy == currentUid()
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.deletedAt == null
+          && validCompletedItemCreate(request.resource.data);
+        allow update: if currentUserAllowsNormalWrites()
+          && listAllowsNormalWrites(listId)
+          && canEditListContent(listId)
+          && listItemsAreMutable(listId)
+          && validListItemUpdate(request.resource.data, listId)
+          && request.resource.data.listId == resource.data.listId
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.catalogSource == resource.data.catalogSource
+          && request.resource.data.catalogItemId == resource.data.catalogItemId
+          && request.resource.data.productKey == resource.data.productKey
+          && request.resource.data.updatedBy == currentUid()
+          && request.resource.data.updatedAt == request.time
+          && validSoftDeleteTransition()
+          && validCompletedItemUpdate();
+        allow update: if currentUserCanCleanup()
+          && isListOwner(listId)
+          && listIsPurging(listId)
+          && validListItemUpdate(request.resource.data, listId)
+          && request.resource.data.listId == resource.data.listId
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.catalogSource == resource.data.catalogSource
+          && request.resource.data.catalogItemId == resource.data.catalogItemId
+          && request.resource.data.productKey == resource.data.productKey
+          && request.resource.data.updatedBy == currentUid()
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.deletedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'deletedAt',
+            'updatedBy',
+            'updatedAt'
+          ]);
+        allow delete: if isListOwner(listId)
+          && resource.data.deletedAt is timestamp
+          && ((currentUserAllowsNormalWrites()
+              && listAllowsNormalWrites(listId)
+              && listItemsAreMutable(listId))
+            || (currentUserCanCleanup() && listIsPurging(listId)));
+      }
+
+      match /purchaseSessions/{sessionId} {
+        allow read: if isListMember(listId);
+        allow create: if currentUserAllowsNormalWrites()
+          && listAllowsNormalWrites(listId)
+          && isListOwner(listId)
+          && get(listPath(listId)).data.type == 'shopping'
+          && get(listPath(listId)).data.activePurchaseSessionId == null
+          && getAfter(listPath(listId)).data.activePurchaseSessionId == sessionId
+          && validPurchaseSession(request.resource.data, listId)
+          && request.resource.data.listNameSnapshot == get(listPath(listId)).data.name
+          && request.resource.data.status == 'active'
+          && request.resource.data.startedBy == currentUid()
+          && request.resource.data.startedAt == request.time
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.updatedAt == request.time
+          && request.resource.data.completedBy == null
+          && request.resource.data.completedAt == null
+          && request.resource.data.cancelledBy == null
+          && request.resource.data.cancelledAt == null
+          && request.resource.data.finalizationState == 'none'
+          && request.resource.data.finalizationCommitId == null
+          && request.resource.data.finalizationStartedAt == null
+          && request.resource.data.pendingItemsResolution == null
+          && request.resource.data.pendingListId == null
+          && request.resource.data.pendingListNameSnapshot == null
+          && request.resource.data.purchasedItemCount == 0
+          && request.resource.data.pendingItemCount == 0
+          && request.resource.data.materializedItemCount == 0;
+        allow update: if currentUserAllowsNormalWrites()
+          && listAllowsNormalWrites(listId)
+          && isListOwner(listId)
+          && validPurchaseSession(request.resource.data, listId)
+          && validPurchaseSessionUpdate(listId, sessionId);
+        allow update: if currentUserCanCleanup()
+          && isListOwner(listId)
+          && validDeletionLockedSessionCancellation(listId, sessionId);
+        allow delete: if currentUserCanCleanup()
+          && listIsPurging(listId)
+          && isListOwner(listId)
+          && resource.data.status in ['completed', 'cancelled']
+          && get(listPath(listId)).data.deletedAt is timestamp;
+
+        match /records/{recordId} {
+          allow read: if isListMember(listId);
+          allow create: if currentUserAllowsNormalWrites()
+            && listAllowsNormalWrites(listId)
+            && canEditListContent(listId)
+            && recordId == request.resource.data.listItemId
+            && validPurchaseSessionItemRecord(request.resource.data, listId, sessionId)
+            && request.resource.data.updatedBy == currentUid()
+            && request.resource.data.createdAt == request.time
+            && request.resource.data.updatedAt == request.time
+            && activeMutablePurchaseSession(listId, sessionId)
+            && get(itemPath(listId, recordId)).data.productKey
+              == request.resource.data.productKey;
+          allow update: if currentUserAllowsNormalWrites()
+            && listAllowsNormalWrites(listId)
+            && canEditListContent(listId)
+            && recordId == resource.data.listItemId
+            && validPurchaseSessionItemRecord(request.resource.data, listId, sessionId)
+            && request.resource.data.listId == resource.data.listId
+            && request.resource.data.purchaseSessionId == resource.data.purchaseSessionId
+            && request.resource.data.listItemId == resource.data.listItemId
+            && request.resource.data.productKey == resource.data.productKey
+            && request.resource.data.catalogSource == resource.data.catalogSource
+            && request.resource.data.catalogItemId == resource.data.catalogItemId
+            && request.resource.data.updatedBy == currentUid()
+            && (request.resource.data.createdAt == resource.data.createdAt
+              || request.resource.data.createdAt == request.time)
+            && request.resource.data.updatedAt == request.time
+            && activeMutablePurchaseSession(listId, sessionId);
+          allow delete: if currentUserCanCleanup()
+            && listIsPurging(listId)
+            && isListOwner(listId)
+            && get(sessionPath(listId, sessionId)).data.status in ['completed', 'cancelled']
+            && get(listPath(listId)).data.deletedAt is timestamp;
+        }
+      }
+
+      match /activity/{activityId} {
+        allow read: if isListMember(listId);
+        allow create: if currentUserAllowsNormalWrites()
+          && listAllowsNormalWrites(listId)
+          && validActivity(request.resource.data, listId)
+          && request.resource.data.actorUid == currentUid()
+          && request.resource.data.createdAt == request.time
+          && (validItemActivity(listId)
+            || validPurchaseActivity(listId)
+            || validInvitationAcceptedActivity(listId)
+            || validSelfLeaveActivity(listId)
+            || validOwnerMemberRemovalActivity(listId));
+        allow update: if false;
+        allow delete: if currentUserCanCleanup()
+          && listIsPurging(listId)
+          && isListOwner(listId);
+      }
+
+      match /priceRecords/{recordId} {
+        allow read: if isListMember(listId);
+        allow create: if currentUserAllowsNormalWrites()
+          && listAllowsNormalWrites(listId)
+          && isListOwner(listId)
+          && validPriceRecord(request.resource.data, listId)
+          && validPriceRecordActor(listId, request.resource.data)
+          && recordId == request.resource.data.purchaseSessionId
+            + '_'
+            + request.resource.data.listItemId
+          && get(sessionPath(
+            listId,
+            request.resource.data.purchaseSessionId
+          )).data.status == 'active'
+          && get(sessionPath(
+            listId,
+            request.resource.data.purchaseSessionId
+          )).data.finalizationState == 'materializing'
+          && request.resource.data.finalizationCommitId
+            == get(sessionPath(
+              listId,
+              request.resource.data.purchaseSessionId
+            )).data.finalizationCommitId
+          && request.resource.data.purchasedAt
+            == get(sessionPath(
+              listId,
+              request.resource.data.purchaseSessionId
+            )).data.finalizationStartedAt;
+        allow update: if false;
+        allow delete: if currentUserCanCleanup()
+          && listIsPurging(listId)
+          && isListOwner(listId)
+          && get(listPath(listId)).data.deletedAt is timestamp;
+      }
+
+      match /{unknownSubcollection}/{document=**} {
+        allow read, write: if false;
+      }
+    }
+
+    function validMember(data, memberUid) {
+      return data.keys().hasAll(['uid', 'role', 'joinedAt'])
+        && data.keys().hasOnly([
+          'uid',
+          'role',
+          'joinedAt',
+          'invitedBy',
+          'invitationId',
+          'displayNameSnapshot',
+          'photoURLSnapshot'
+        ])
+        && data.uid == memberUid
+        && data.role in ['owner', 'editor', 'viewer']
+        && data.joinedAt is timestamp
+        && optionalString(data, 'invitedBy', 128)
+        && optionalString(data, 'invitationId', 256)
+        && optionalString(data, 'displayNameSnapshot', 120)
+        && optionalString(data, 'photoURLSnapshot', 2048);
+    }
+
+    function validInitialOwnerMember(listId, memberUid) {
+      return signedIn()
+        && memberUid == currentUid()
+        && validMember(request.resource.data, memberUid)
+        && request.resource.data.role == 'owner'
+        && request.resource.data.joinedAt == request.time
+        && getAfter(listPath(listId)).data.ownerUid == currentUid()
+        && getAfter(listPath(listId)).data.createdBy == currentUid();
+    }
+
+    function validOwnerAddedMember(listId, memberUid) {
+      return isListOwner(listId)
+        && !exists(accountDeletionLockPath(memberUid))
+        && validMember(request.resource.data, memberUid)
+        && request.resource.data.role in ['editor', 'viewer']
+        && request.resource.data.joinedAt == request.time;
+    }
+
+    function hasVerifiedEmail() {
+      return signedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
+
+    function isInvitationRecipient(invitation) {
+      return invitation.type == 'link'
+        || (invitation.type == 'email'
+          && hasVerifiedEmail()
+          && invitation.inviteeEmailNormalized == request.auth.token.email.lower());
+    }
+
+    function validAcceptedInvitationMember(listId, memberUid) {
+      let invitationId = request.resource.data.invitationId;
+      let invitationBefore = get(invitationPath(invitationId)).data;
+      let invitationAfter = getAfter(invitationPath(invitationId)).data;
+      return signedIn()
+        && !exists(accountDeletionLockPath(get(listPath(listId)).data.ownerUid))
+        && memberUid == currentUid()
+        && request.resource.data.keys().hasAny(['invitationId'])
+        && validMember(request.resource.data, memberUid)
+        && request.resource.data.role in ['editor', 'viewer']
+        && request.resource.data.joinedAt == request.time
+        && invitationBefore.listId == listId
+        && invitationBefore.status == 'pending'
+        && invitationBefore.role == request.resource.data.role
+        && invitationBefore.expiresAt > request.time
+        && isInvitationRecipient(invitationBefore)
+        && invitationAfter.status == 'accepted'
+        && invitationAfter.respondedBy == currentUid()
+        && invitationAfter.respondedAt == request.time;
+    }
+
+    function validListItem(data, listId) {
+      // Required fields are all dereferenced and validated below. `hasOnly`
+      // rejects unknown data without duplicating the large key list in
+      // `hasAll`, keeping item writes below the Rules 1,000-expression limit.
+      return data.keys().hasOnly([
+          'listId',
+          'productKey',
+          'catalogSource',
+          'catalogItemId',
+          'name',
+          'normalizedName',
+          'categoryId',
+          'categoryNameSnapshot',
+          'quantity',
+          'unit',
+          'notes',
+          'priority',
+          'tags',
+          'estimatedUnitPriceCents',
+          'estimatedTotalPriceCents',
+          'paidUnitPriceCents',
+          'paidTotalPriceCents',
+          'storeOverrideId',
+          'storeNameSnapshot',
+          'targetPerson',
+          'links',
+          'recurring',
+          'wishlistStatus',
+          'completed',
+          'completedAt',
+          'completedBy',
+          'sortOrder',
+          'deletedAt',
+          'createdBy',
+          'createdAt',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && data.listId == listId
+        && isShortString(data.productKey, 512)
+        && validListItemProductIdentity(data)
+        && isShortString(data.name, 120)
+        && isShortString(data.normalizedName, 120)
+        && optionalPositiveNumber(data, 'quantity')
+        && (!data.keys().hasAny(['tags'])
+          || validStringList(data.tags, 30, 3600))
+        && optionalNonNegativeInt(data, 'estimatedUnitPriceCents')
+        && optionalNonNegativeInt(data, 'estimatedTotalPriceCents')
+        && optionalNonNegativeInt(data, 'paidUnitPriceCents')
+        && optionalNonNegativeInt(data, 'paidTotalPriceCents')
+        && (!data.keys().hasAny(['links']) || validLinks(data.links))
+        && data.completed is bool
+        && (data.completedAt == null || data.completedAt is timestamp)
+        && (data.completedBy == null || isShortString(data.completedBy, 128))
+        && (!data.keys().hasAny(['sortOrder']) || data.sortOrder is number)
+        && (data.deletedAt == null || data.deletedAt is timestamp)
+        && isShortString(data.createdBy, 128)
+        && data.createdAt is timestamp
+        && isShortString(data.updatedBy, 128)
+        && data.updatedAt is timestamp;
+    }
+
+    // Updates validate immutable/core fields every time and validate optional
+    // fields only when they changed. Besides staying below the Rules runtime's
+    // 1,000-expression ceiling, this mirrors Firestore's small-write strategy.
+    function validListItemUpdate(data, listId) {
+      let changed = data.diff(resource.data).affectedKeys();
+      return data.keys().hasOnly([
+          'listId',
+          'productKey',
+          'catalogSource',
+          'catalogItemId',
+          'name',
+          'normalizedName',
+          'categoryId',
+          'categoryNameSnapshot',
+          'quantity',
+          'unit',
+          'notes',
+          'priority',
+          'tags',
+          'estimatedUnitPriceCents',
+          'estimatedTotalPriceCents',
+          'paidUnitPriceCents',
+          'paidTotalPriceCents',
+          'storeOverrideId',
+          'storeNameSnapshot',
+          'targetPerson',
+          'links',
+          'recurring',
+          'wishlistStatus',
+          'completed',
+          'completedAt',
+          'completedBy',
+          'sortOrder',
+          'deletedAt',
+          'createdBy',
+          'createdAt',
+          'updatedBy',
+          'updatedAt'
+        ])
+        && data.listId == listId
+        && isShortString(data.name, 120)
+        && isShortString(data.normalizedName, 120)
+        && data.completed is bool
+        && (data.completedAt == null || data.completedAt is timestamp)
+        && (data.completedBy == null || isShortString(data.completedBy, 128))
+        && (data.deletedAt == null || data.deletedAt is timestamp)
+        && isShortString(data.createdBy, 128)
+        && data.createdAt is timestamp
+        && isShortString(data.updatedBy, 128)
+        && data.updatedAt is timestamp
+        && (!changed.hasAny(['categoryId']) || optionalString(data, 'categoryId', 256))
+        && (!changed.hasAny(['categoryNameSnapshot'])
+          || optionalString(data, 'categoryNameSnapshot', 120))
+        && (!changed.hasAny(['quantity']) || optionalPositiveNumber(data, 'quantity'))
+        && (!changed.hasAny(['unit'])
+          || !data.keys().hasAny(['unit'])
+          || data.unit == null
+          || validUnitReference(data.unit))
+        && (!changed.hasAny(['notes']) || optionalString(data, 'notes', 4000))
+        && (!changed.hasAny(['priority'])
+          || !data.keys().hasAny(['priority'])
+          || data.priority == null
+          || data.priority in ['low', 'medium', 'high'])
+        && (!changed.hasAny(['tags'])
+          || !data.keys().hasAny(['tags'])
+          || validStringList(data.tags, 30, 3600))
+        && (!changed.hasAny(['estimatedUnitPriceCents'])
+          || optionalNonNegativeInt(data, 'estimatedUnitPriceCents'))
+        && (!changed.hasAny(['estimatedTotalPriceCents'])
+          || optionalNonNegativeInt(data, 'estimatedTotalPriceCents'))
+        && (!changed.hasAny(['paidUnitPriceCents'])
+          || optionalNonNegativeInt(data, 'paidUnitPriceCents'))
+        && (!changed.hasAny(['paidTotalPriceCents'])
+          || optionalNonNegativeInt(data, 'paidTotalPriceCents'))
+        && (!changed.hasAny(['storeOverrideId'])
+          || optionalString(data, 'storeOverrideId', 256))
+        && (!changed.hasAny(['storeNameSnapshot'])
+          || optionalString(data, 'storeNameSnapshot', 120))
+        && (!changed.hasAny(['targetPerson'])
+          || optionalString(data, 'targetPerson', 120))
+        && (!changed.hasAny(['links'])
+          || !data.keys().hasAny(['links'])
+          || validLinks(data.links))
+        && (!changed.hasAny(['recurring'])
+          || !data.keys().hasAny(['recurring'])
+          || data.recurring == null
+          || (data.recurring is map
+            && data.recurring.keys().hasAll(['type', 'interval'])
+            && data.recurring.keys().hasOnly(['type', 'interval'])
+            && data.recurring.type in ['weekly', 'monthly']
+            && data.recurring.interval is int
+            && data.recurring.interval >= 1))
+        && (!changed.hasAny(['wishlistStatus'])
+          || !data.keys().hasAny(['wishlistStatus'])
+          || data.wishlistStatus == null
+          || data.wishlistStatus in [
+            'wanted',
+            'researching',
+            'planned',
+            'purchased',
+            'abandoned'
+          ])
+        && (!changed.hasAny(['sortOrder'])
+          || !data.keys().hasAny(['sortOrder'])
+          || data.sortOrder is number);
+    }
+
+    function validCompletedItemCreate(data) {
+      return (!data.completed && data.completedAt == null && data.completedBy == null)
+        || (data.completed
+          && data.completedAt == request.time
+          && data.completedBy == currentUid());
+    }
+
+    function validCompletedItemUpdate() {
+      return (request.resource.data.completed == resource.data.completed
+          && request.resource.data.completedAt == resource.data.completedAt
+          && request.resource.data.completedBy == resource.data.completedBy)
+        || (!resource.data.completed
+          && request.resource.data.completed
+          && request.resource.data.completedAt == request.time
+          && request.resource.data.completedBy == currentUid())
+        || (resource.data.completed
+          && !request.resource.data.completed
+          && request.resource.data.completedAt == null
+          && request.resource.data.completedBy == null);
+    }
+
+    function validPurchaseSession(data, listId) {
+      return data.keys().hasAll([
+          'listId',
+          'listNameSnapshot',
+          'status',
+          'startedBy',
+          'startedAt',
+          'completedBy',
+          'completedByNameSnapshot',
+          'completedAt',
+          'cancelledBy',
+          'cancelledAt',
+          'estimatedTotalCents',
+          'paidTotalCents',
+          'purchasedItemCount',
+          'pendingItemCount',
+          'finalizationState',
+          'finalizationCommitId',
+          'finalizationStartedAt',
+          'pendingItemsResolution',
+          'pendingListId',
+          'pendingListNameSnapshot',
+          'materializedItemCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'listId',
+          'listNameSnapshot',
+          'status',
+          'defaultStoreId',
+          'defaultStoreNameSnapshot',
+          'startedBy',
+          'startedAt',
+          'completedBy',
+          'completedByNameSnapshot',
+          'completedAt',
+          'cancelledBy',
+          'cancelledAt',
+          'estimatedTotalCents',
+          'paidTotalCents',
+          'purchasedItemCount',
+          'pendingItemCount',
+          'finalizationState',
+          'finalizationCommitId',
+          'finalizationStartedAt',
+          'pendingItemsResolution',
+          'pendingListId',
+          'pendingListNameSnapshot',
+          'materializedItemCount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.listId == listId
+        && isShortString(data.listNameSnapshot, 120)
+        && data.status in ['active', 'completed', 'cancelled']
+        && optionalString(data, 'defaultStoreId', 256)
+        && optionalString(data, 'defaultStoreNameSnapshot', 120)
+        && isShortString(data.startedBy, 128)
+        && data.startedAt is timestamp
+        && optionalString(data, 'completedBy', 128)
+        && optionalString(data, 'completedByNameSnapshot', 120)
+        && optionalTimestamp(data, 'completedAt')
+        && optionalString(data, 'cancelledBy', 128)
+        && optionalTimestamp(data, 'cancelledAt')
+        && optionalNonNegativeInt(data, 'estimatedTotalCents')
+        && optionalNonNegativeInt(data, 'paidTotalCents')
+        && data.purchasedItemCount is int
+        && data.purchasedItemCount >= 0
+        && data.pendingItemCount is int
+        && data.pendingItemCount >= 0
+        && data.finalizationState in ['none', 'freezing', 'materializing', 'ready']
+        && optionalString(data, 'finalizationCommitId', 256)
+        && optionalTimestamp(data, 'finalizationStartedAt')
+        && (data.pendingItemsResolution == null
+          || data.pendingItemsResolution in [
+            'keep_in_list',
+            'complete_list',
+            'create_new_list'
+          ])
+        && optionalString(data, 'pendingListId', 256)
+        && optionalString(data, 'pendingListNameSnapshot', 120)
+        && data.materializedItemCount is int
+        && data.materializedItemCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Account deletion only changes the lifecycle/finalization fields below.
+    // The session was schema-validated on creation and every normal update;
+    // limiting the diff preserves all identity, monetary and snapshot fields
+    // without re-evaluating the full validator beyond Rules' 1,000-expression
+    // ceiling during the coordinated list+session transaction.
+    function validDeletionLockedSessionCancellation(listId, sessionId) {
+      return currentUserHasDeletionLock()
+        && resource.data.status == 'active'
+        && request.resource.data.status == 'cancelled'
+        && request.resource.data.cancelledBy == currentUid()
+        && request.resource.data.cancelledAt == request.time
+        && request.resource.data.completedBy == null
+        && request.resource.data.completedAt == null
+        && request.resource.data.finalizationState == 'none'
+        && request.resource.data.finalizationCommitId == null
+        && request.resource.data.finalizationStartedAt == null
+        && request.resource.data.pendingItemsResolution == null
+        && request.resource.data.pendingListId == null
+        && request.resource.data.pendingListNameSnapshot == null
+        && request.resource.data.materializedItemCount == 0
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status',
+          'finalizationState',
+          'finalizationCommitId',
+          'finalizationStartedAt',
+          'pendingItemsResolution',
+          'pendingListId',
+          'pendingListNameSnapshot',
+          'materializedItemCount',
+          'completedBy',
+          'completedAt',
+          'cancelledBy',
+          'cancelledAt',
+          'updatedAt'
+        ])
+        && getAfter(listPath(listId)).data.activePurchaseSessionId == null
+        && getAfter(listPath(listId)).data.deletedAt is timestamp
+        && get(listPath(listId)).data.activePurchaseSessionId == sessionId;
+    }
+
+    function validPurchaseSessionUpdate(listId, sessionId) {
+      return request.resource.data.listId == resource.data.listId
+        && request.resource.data.listNameSnapshot == resource.data.listNameSnapshot
+        && request.resource.data.startedBy == resource.data.startedBy
+        && request.resource.data.startedAt == resource.data.startedAt
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.updatedAt == request.time
+        && resource.data.status == 'active'
+        && (request.resource.data.status == 'active'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'defaultStoreId',
+            'defaultStoreNameSnapshot',
+            'estimatedTotalCents',
+            'paidTotalCents',
+            'purchasedItemCount',
+            'pendingItemCount',
+            'finalizationState',
+            'finalizationCommitId',
+            'finalizationStartedAt',
+            'pendingItemsResolution',
+            'pendingListId',
+            'pendingListNameSnapshot',
+            'materializedItemCount',
+            'updatedAt'
+          ])
+          && validFinalizationMetadataTransition()
+          || (request.resource.data.status == 'completed'
+            && resource.data.finalizationState == 'ready'
+            && request.resource.data.finalizationState == 'ready'
+            && request.resource.data.completedBy == currentUid()
+            && optionalString(request.resource.data, 'completedByNameSnapshot', 120)
+            && request.resource.data.completedAt == request.time
+            && request.resource.data.cancelledBy == null
+            && request.resource.data.cancelledAt == null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status',
+              'completedBy',
+              'completedByNameSnapshot',
+              'completedAt',
+              'updatedAt'
+            ])
+            && getAfter(listPath(listId)).data.activePurchaseSessionId == null)
+          || (request.resource.data.status == 'cancelled'
+            && resource.data.finalizationState == 'none'
+            && request.resource.data.finalizationState == 'none'
+            && request.resource.data.cancelledBy == currentUid()
+            && request.resource.data.cancelledAt == request.time
+            && request.resource.data.completedBy == null
+            && request.resource.data.completedAt == null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status',
+              'cancelledBy',
+              'cancelledAt',
+              'updatedAt'
+            ])
+            && getAfter(listPath(listId)).data.activePurchaseSessionId == null)
+          || (request.resource.data.status == 'cancelled'
+            && currentUserHasDeletionLock()
+            && request.resource.data.finalizationState == 'none'
+            && request.resource.data.finalizationCommitId == null
+            && request.resource.data.finalizationStartedAt == null
+            && request.resource.data.pendingItemsResolution == null
+            && request.resource.data.pendingListId == null
+            && request.resource.data.pendingListNameSnapshot == null
+            && request.resource.data.materializedItemCount == 0
+            && request.resource.data.cancelledBy == currentUid()
+            && request.resource.data.cancelledAt == request.time
+            && request.resource.data.completedBy == null
+            && request.resource.data.completedAt == null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+              'status',
+              'finalizationState',
+              'finalizationCommitId',
+              'finalizationStartedAt',
+              'pendingItemsResolution',
+              'pendingListId',
+              'pendingListNameSnapshot',
+              'materializedItemCount',
+              'completedBy',
+              'completedAt',
+              'cancelledBy',
+              'cancelledAt',
+              'updatedAt'
+            ])
+            && getAfter(listPath(listId)).data.activePurchaseSessionId == null
+            && getAfter(listPath(listId)).data.deletedAt is timestamp))
+        && (request.resource.data.status == 'active'
+          || get(listPath(listId)).data.activePurchaseSessionId == sessionId);
+    }
+
+    function validFinalizationMetadataTransition() {
+      return (resource.data.finalizationState == 'none'
+          && request.resource.data.finalizationState == 'none'
+          && request.resource.data.finalizationCommitId == null
+          && request.resource.data.finalizationStartedAt == null
+          && request.resource.data.pendingItemsResolution == null
+          && request.resource.data.pendingListId == null
+          && request.resource.data.pendingListNameSnapshot == null
+          && request.resource.data.materializedItemCount == 0)
+        || (resource.data.finalizationState == 'none'
+          && request.resource.data.finalizationState == 'freezing'
+          && isShortString(request.resource.data.finalizationCommitId, 256)
+          && request.resource.data.finalizationStartedAt == request.time
+          && request.resource.data.pendingItemsResolution in [
+            'keep_in_list',
+            'complete_list',
+            'create_new_list'
+          ]
+          && ((request.resource.data.pendingItemsResolution == 'create_new_list'
+              && isShortString(request.resource.data.pendingListId, 256))
+            || (request.resource.data.pendingItemsResolution != 'create_new_list'
+              && request.resource.data.pendingListId == null))
+          && ((request.resource.data.pendingItemsResolution == 'create_new_list'
+              && isShortString(request.resource.data.pendingListNameSnapshot, 120))
+            || (request.resource.data.pendingItemsResolution != 'create_new_list'
+              && request.resource.data.pendingListNameSnapshot == null))
+          && request.resource.data.materializedItemCount == 0)
+        || (resource.data.finalizationState in ['freezing', 'materializing']
+          && request.resource.data.finalizationState in ['materializing', 'ready']
+          && (request.resource.data.finalizationState == resource.data.finalizationState
+            || (resource.data.finalizationState == 'freezing'
+              && request.resource.data.finalizationState == 'materializing')
+            || (resource.data.finalizationState == 'materializing'
+              && request.resource.data.finalizationState == 'ready'))
+          && request.resource.data.finalizationCommitId == resource.data.finalizationCommitId
+          && request.resource.data.finalizationStartedAt == resource.data.finalizationStartedAt
+          && request.resource.data.pendingItemsResolution == resource.data.pendingItemsResolution
+          && request.resource.data.pendingListId == resource.data.pendingListId
+          && request.resource.data.pendingListNameSnapshot
+            == resource.data.pendingListNameSnapshot
+          && request.resource.data.materializedItemCount >= resource.data.materializedItemCount)
+        || (resource.data.finalizationState == 'ready'
+          && request.resource.data.finalizationState == 'ready'
+          && request.resource.data.finalizationCommitId == resource.data.finalizationCommitId
+          && request.resource.data.finalizationStartedAt == resource.data.finalizationStartedAt
+          && request.resource.data.pendingItemsResolution == resource.data.pendingItemsResolution
+          && request.resource.data.pendingListId == resource.data.pendingListId
+          && request.resource.data.pendingListNameSnapshot
+            == resource.data.pendingListNameSnapshot
+          && request.resource.data.materializedItemCount == resource.data.materializedItemCount);
+    }
+
+    function activeMutablePurchaseSession(listId, sessionId) {
+      return get(listPath(listId)).data.activePurchaseSessionId == sessionId
+        && get(sessionPath(listId, sessionId)).data.status == 'active'
+        && get(sessionPath(listId, sessionId)).data.finalizationState == 'none';
+    }
+
+    function listItemsAreMutable(listId) {
+      let activeSessionId = get(listPath(listId)).data.activePurchaseSessionId;
+      return activeSessionId == null
+        || get(sessionPath(listId, activeSessionId)).data.finalizationState == 'none';
+    }
+
+    function validPurchaseSessionItemRecord(data, listId, sessionId) {
+      return data.keys().hasAll([
+          'listId',
+          'purchaseSessionId',
+          'listItemId',
+          'productKey',
+          'catalogSource',
+          'catalogItemId',
+          'itemNameSnapshot',
+          'categoryNameSnapshot',
+          'quantity',
+          'unit',
+          'purchased',
+          'paidUnitPriceCents',
+          'paidTotalPriceCents',
+          'storeOverrideId',
+          'storeOverrideNameSnapshot',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'listId',
+          'purchaseSessionId',
+          'listItemId',
+          'productKey',
+          'catalogSource',
+          'catalogItemId',
+          'itemNameSnapshot',
+          'categoryNameSnapshot',
+          'quantity',
+          'unit',
+          'purchased',
+          'paidUnitPriceCents',
+          'paidTotalPriceCents',
+          'storeOverrideId',
+          'storeOverrideNameSnapshot',
+          'updatedBy',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.listId == listId
+        && data.purchaseSessionId == sessionId
+        && isShortString(data.listItemId, 256)
+        && isShortString(data.productKey, 512)
+        && (data.catalogSource == null || data.catalogSource in ['global', 'personal'])
+        && optionalString(data, 'catalogItemId', 256)
+        && isShortString(data.itemNameSnapshot, 120)
+        && optionalString(data, 'categoryNameSnapshot', 120)
+        && optionalPositiveNumber(data, 'quantity')
+        && (data.unit == null || validUnitReference(data.unit))
+        && data.purchased is bool
+        && optionalNonNegativeInt(data, 'paidUnitPriceCents')
+        && optionalNonNegativeInt(data, 'paidTotalPriceCents')
+        && optionalString(data, 'storeOverrideId', 256)
+        && optionalString(data, 'storeOverrideNameSnapshot', 120)
+        && isShortString(data.updatedBy, 128)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function validActivity(data, listId) {
+      return data.keys().hasAll(['listId', 'type', 'actorUid', 'createdAt'])
+        && data.keys().hasOnly([
+          'listId',
+          'type',
+          'actorUid',
+          'actorNameSnapshot',
+          'itemId',
+          'itemNameSnapshot',
+          'memberUid',
+          'memberNameSnapshot',
+          'metadata',
+          'createdAt',
+          'expiresAt'
+        ])
+        && data.listId == listId
+        && data.type in [
+          'item_added',
+          'item_updated',
+          'item_completed',
+          'item_reopened',
+          'item_deleted',
+          'item_restored',
+          'member_added',
+          'member_removed',
+          'purchase_started',
+          'purchase_completed'
+        ]
+        && isShortString(data.actorUid, 128)
+        && optionalString(data, 'actorNameSnapshot', 120)
+        && optionalString(data, 'itemId', 256)
+        && optionalString(data, 'itemNameSnapshot', 120)
+        && optionalString(data, 'memberUid', 128)
+        && optionalString(data, 'memberNameSnapshot', 120)
+        && (!data.keys().hasAny(['metadata']) || data.metadata is map)
+        && data.createdAt is timestamp
+        && optionalTimestamp(data, 'expiresAt');
+    }
+
+    function hasNoItemActivityPayload(data) {
+      return nullOrAbsent(data, 'itemId')
+        && nullOrAbsent(data, 'itemNameSnapshot');
+    }
+
+    function hasNoMemberActivityPayload(data) {
+      return nullOrAbsent(data, 'memberUid')
+        && nullOrAbsent(data, 'memberNameSnapshot');
+    }
+
+    function validItemActivity(listId) {
+      let data = request.resource.data;
+      return data.type in [
+          'item_added',
+          'item_updated',
+          'item_completed',
+          'item_reopened',
+          'item_deleted',
+          'item_restored'
+        ]
+        && canEditListContent(listId)
+        && isShortString(data.itemId, 256)
+        && isShortString(data.itemNameSnapshot, 120)
+        && hasNoMemberActivityPayload(data)
+        && data.metadata is map
+        && data.metadata.keys().hasOnly([])
+        && validItemActivityTransition(listId, data.itemId, data.type);
+    }
+
+    function validItemActivityTargetAfter(listId, itemId) {
+      let itemAfter = getAfter(itemPath(listId, itemId)).data;
+      return existsAfter(itemPath(listId, itemId))
+        && itemAfter.listId == listId
+        && itemAfter.name == request.resource.data.itemNameSnapshot
+        && itemAfter.updatedBy == currentUid()
+        && itemAfter.updatedAt == request.time;
+    }
+
+    function validItemActivityTransition(listId, itemId, activityType) {
+      let itemBefore = get(itemPath(listId, itemId)).data;
+      let itemAfter = getAfter(itemPath(listId, itemId)).data;
+      return validItemActivityTargetAfter(listId, itemId)
+        && ((activityType == 'item_added'
+            && !exists(itemPath(listId, itemId))
+            && itemAfter.createdBy == currentUid()
+            && itemAfter.createdAt == request.time
+            && !itemAfter.completed
+            && itemAfter.deletedAt == null)
+          || (exists(itemPath(listId, itemId))
+            && activityType == 'item_updated'
+            && itemAfter.completed == itemBefore.completed
+            && itemAfter.deletedAt == itemBefore.deletedAt)
+          || (exists(itemPath(listId, itemId))
+            && activityType == 'item_completed'
+            && !itemBefore.completed
+            && itemAfter.completed)
+          || (exists(itemPath(listId, itemId))
+            && activityType == 'item_reopened'
+            && itemBefore.completed
+            && !itemAfter.completed)
+          || (exists(itemPath(listId, itemId))
+            && activityType == 'item_deleted'
+            && itemBefore.deletedAt == null
+            && itemAfter.deletedAt == request.time)
+          || (exists(itemPath(listId, itemId))
+            && activityType == 'item_restored'
+            && itemBefore.deletedAt is timestamp
+            && itemAfter.deletedAt == null));
+    }
+
+    function validPurchaseActivity(listId) {
+      return request.resource.data.type in ['purchase_started', 'purchase_completed']
+        && hasNoItemActivityPayload(request.resource.data)
+        && hasNoMemberActivityPayload(request.resource.data)
+        && request.resource.data.metadata is map
+        && request.resource.data.metadata.keys().hasAll(['sessionId'])
+        && request.resource.data.metadata.keys().hasOnly(['sessionId'])
+        && isShortString(request.resource.data.metadata.sessionId, 256)
+        && isListOwner(listId)
+        && validPurchaseActivitySession(
+          listId,
+          request.resource.data.metadata.sessionId,
+          request.resource.data.type
+        );
+    }
+
+    function validPurchaseActivitySession(listId, sessionId, activityType) {
+      let sessionAfter = getAfter(sessionPath(listId, sessionId)).data;
+      return (activityType == 'purchase_started'
+          && sessionAfter.status == 'active'
+          && sessionAfter.startedBy == currentUid())
+        || (activityType == 'purchase_completed'
+          && sessionAfter.status == 'completed'
+          && sessionAfter.completedBy == currentUid());
+    }
+
+    function validInvitationAcceptedActivity(listId) {
+      return request.resource.data.type == 'member_added'
+        && request.resource.data.memberUid == currentUid()
+        && hasNoItemActivityPayload(request.resource.data)
+        && request.resource.data.metadata is map
+        && request.resource.data.metadata.keys().hasAll(['invitationId', 'role'])
+        && request.resource.data.metadata.keys().hasOnly(['invitationId', 'role'])
+        && isShortString(request.resource.data.metadata.invitationId, 256)
+        && request.resource.data.metadata.role in ['editor', 'viewer']
+        && validInvitationAcceptedActivityDetails(
+          listId,
+          request.resource.data.metadata.invitationId,
+          request.resource.data.metadata.role
+        );
+    }
+
+    function validInvitationAcceptedActivityDetails(listId, invitationId, role) {
+      let invitationBefore = get(invitationPath(invitationId)).data;
+      let invitationAfter = getAfter(invitationPath(invitationId)).data;
+      let memberAfter = getAfter(memberPath(listId, currentUid())).data;
+      return !exists(memberPath(listId, currentUid()))
+        && existsAfter(memberPath(listId, currentUid()))
+        && memberAfter.uid == currentUid()
+        && memberAfter.role == role
+        && memberAfter.invitationId == invitationId
+        && invitationBefore.listId == listId
+        && invitationBefore.status == 'pending'
+        && invitationBefore.expiresAt > request.time
+        && invitationBefore.role == role
+        && isInvitationRecipient(invitationBefore)
+        && invitationAfter.status == 'accepted'
+        && invitationAfter.respondedBy == currentUid()
+        && invitationAfter.respondedAt == request.time;
+    }
+
+    function validSelfLeaveActivity(listId) {
+      return request.resource.data.type == 'member_removed'
+        && request.resource.data.memberUid == currentUid()
+        && hasNoItemActivityPayload(request.resource.data)
+        && isListMember(listId)
+        && currentListRole(listId) in ['editor', 'viewer']
+        && !existsAfter(memberPath(listId, currentUid()))
+        && request.resource.data.metadata is map
+        && request.resource.data.metadata.keys().hasAll(['previousRole', 'reason'])
+        && request.resource.data.metadata.keys().hasOnly(['previousRole', 'reason'])
+        && request.resource.data.metadata.previousRole == currentListRole(listId)
+        && request.resource.data.metadata.reason == 'self_left';
+    }
+
+    function validOwnerMemberRemovalActivity(listId) {
+      return request.resource.data.type == 'member_removed'
+        && request.resource.data.memberUid is string
+        && request.resource.data.memberUid != currentUid()
+        && hasNoItemActivityPayload(request.resource.data)
+        && isListOwner(listId)
+        && request.resource.data.memberUid != get(listPath(listId)).data.ownerUid
+        && exists(memberPath(listId, request.resource.data.memberUid))
+        && !existsAfter(memberPath(listId, request.resource.data.memberUid))
+        && request.resource.data.metadata is map
+        && request.resource.data.metadata.keys().hasAll(['previousRole', 'reason'])
+        && request.resource.data.metadata.keys().hasOnly(['previousRole', 'reason'])
+        && request.resource.data.metadata.previousRole
+          == get(memberPath(listId, request.resource.data.memberUid)).data.role
+        && request.resource.data.metadata.reason == 'removed_by_owner';
+    }
+
+    function validPriceRecord(data, listId) {
+      return data.keys().hasAll([
+          'listId',
+          'listNameSnapshot',
+          'listItemId',
+          'purchaseSessionId',
+          'finalizationCommitId',
+          'productKey',
+          'itemNameSnapshot',
+          'normalizedItemName',
+          'searchTokens',
+          'searchPrefixes',
+          'priceKnown',
+          'totalPriceCents',
+          'purchasedAt',
+          'recordedBy'
+        ])
+        && data.keys().hasOnly([
+          'listId',
+          'listNameSnapshot',
+          'listItemId',
+          'purchaseSessionId',
+          'finalizationCommitId',
+          'productKey',
+          'catalogSource',
+          'catalogItemId',
+          'itemNameSnapshot',
+          'normalizedItemName',
+          'searchTokens',
+          'searchPrefixes',
+          'categoryNameSnapshot',
+          'storeId',
+          'storeNameSnapshot',
+          'quantity',
+          'unitSnapshot',
+          'unitPriceCents',
+          'priceKnown',
+          'totalPriceCents',
+          'purchasedAt',
+          'recordedBy'
+        ])
+        && data.listId == listId
+        && isShortString(data.listNameSnapshot, 120)
+        && isShortString(data.listItemId, 256)
+        && isShortString(data.purchaseSessionId, 256)
+        && isShortString(data.finalizationCommitId, 256)
+        && isShortString(data.productKey, 512)
+        && (!data.keys().hasAny(['catalogSource'])
+          || data.catalogSource == null
+          || data.catalogSource in ['global', 'personal'])
+        && optionalString(data, 'catalogItemId', 256)
+        && isShortString(data.itemNameSnapshot, 120)
+        && isShortString(data.normalizedItemName, 120)
+        && validStringList(data.searchTokens, 80, 9600)
+        && validStringList(data.searchPrefixes, 120, 14400)
+        && optionalString(data, 'categoryNameSnapshot', 120)
+        && optionalString(data, 'storeId', 256)
+        && optionalString(data, 'storeNameSnapshot', 120)
+        && optionalPositiveNumber(data, 'quantity')
+        && optionalString(data, 'unitSnapshot', 80)
+        && optionalNonNegativeInt(data, 'unitPriceCents')
+        && data.priceKnown is bool
+        && ((data.priceKnown && data.totalPriceCents is int && data.totalPriceCents >= 0)
+          || (!data.priceKnown && data.totalPriceCents == null))
+        && data.purchasedAt is timestamp
+        && isShortString(data.recordedBy, 128);
+    }
+
+    function validPriceRecordActor(listId, data) {
+      return exists(memberPath(listId, data.recordedBy))
+        || (exists(sessionRecordPath(listId, data.purchaseSessionId, data.listItemId))
+          && get(sessionRecordPath(
+            listId,
+            data.purchaseSessionId,
+            data.listItemId
+          )).data.updatedBy == data.recordedBy)
+        || get(itemPath(listId, data.listItemId)).data.completedBy == data.recordedBy;
+    }
+
+    function validInvitation(data, invitationId) {
+      return data.keys().hasAll([
+          'listId',
+          'listNameSnapshot',
+          'type',
+          'role',
+          'invitedBy',
+          'status',
+          'expiresAt',
+          'createdAt',
+          'respondedAt',
+          'respondedBy',
+          'revokedAt',
+          'revokedBy'
+        ])
+        && data.keys().hasOnly([
+          'listId',
+          'listNameSnapshot',
+          'type',
+          'role',
+          'invitedBy',
+          'inviterNameSnapshot',
+          'inviteeEmailNormalized',
+          'tokenHash',
+          'status',
+          'expiresAt',
+          'createdAt',
+          'respondedAt',
+          'respondedBy',
+          'revokedAt',
+          'revokedBy'
+        ])
+        && isShortString(data.listId, 256)
+        && isShortString(data.listNameSnapshot, 120)
+        && data.type in ['email', 'link']
+        && data.role in ['editor', 'viewer']
+        && isShortString(data.invitedBy, 128)
+        && optionalString(data, 'inviterNameSnapshot', 120)
+        && ((data.type == 'email'
+            && isShortString(data.inviteeEmailNormalized, 320)
+            && data.inviteeEmailNormalized == data.inviteeEmailNormalized.lower()
+            && !data.keys().hasAny(['tokenHash']))
+          || (data.type == 'link'
+            && !data.keys().hasAny(['inviteeEmailNormalized'])
+            && data.tokenHash == invitationId
+            && invitationId.matches('^[0-9a-f]{64}$')))
+        && data.status in ['pending', 'accepted', 'declined', 'revoked', 'expired']
+        && data.expiresAt is timestamp
+        && data.createdAt is timestamp
+        && optionalTimestamp(data, 'respondedAt')
+        && optionalString(data, 'respondedBy', 128)
+        && optionalTimestamp(data, 'revokedAt')
+        && optionalString(data, 'revokedBy', 128);
+    }
+
+    function invitationIdentityUnchanged() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+        'status',
+        'respondedAt',
+        'respondedBy',
+        'revokedAt',
+        'revokedBy'
+      ]);
+    }
+
+    function validInvitationAcceptance(invitationId) {
+      return resource.data.status == 'pending'
+        && resource.data.expiresAt > request.time
+        && isInvitationRecipient(resource.data)
+        && request.resource.data.status == 'accepted'
+        && request.resource.data.respondedBy == currentUid()
+        && request.resource.data.respondedAt == request.time
+        && request.resource.data.revokedBy == resource.data.revokedBy
+        && request.resource.data.revokedAt == resource.data.revokedAt
+        && getAfter(memberPath(resource.data.listId, currentUid())).data.uid == currentUid()
+        && getAfter(memberPath(resource.data.listId, currentUid())).data.role == resource.data.role
+        && getAfter(memberPath(
+          resource.data.listId,
+          currentUid()
+        )).data.invitationId == invitationId;
+    }
+
+    function validInvitationDecline() {
+      return resource.data.status == 'pending'
+        && isInvitationRecipient(resource.data)
+        && request.resource.data.status == 'declined'
+        && request.resource.data.respondedBy == currentUid()
+        && request.resource.data.respondedAt == request.time
+        && request.resource.data.revokedBy == resource.data.revokedBy
+        && request.resource.data.revokedAt == resource.data.revokedAt;
+    }
+
+    function validInvitationRevocation() {
+      return resource.data.status == 'pending'
+        && isListOwner(resource.data.listId)
+        && request.resource.data.status == 'revoked'
+        && request.resource.data.revokedBy == currentUid()
+        && request.resource.data.revokedAt == request.time
+        && request.resource.data.respondedBy == resource.data.respondedBy
+        && request.resource.data.respondedAt == resource.data.respondedAt;
+    }
+
+    function validInvitationExpiration() {
+      return resource.data.status == 'pending'
+        && resource.data.expiresAt <= request.time
+        && (isListOwner(resource.data.listId) || isInvitationRecipient(resource.data))
+        && request.resource.data.status == 'expired'
+        && request.resource.data.respondedBy == resource.data.respondedBy
+        && request.resource.data.respondedAt == resource.data.respondedAt
+        && request.resource.data.revokedBy == resource.data.revokedBy
+        && request.resource.data.revokedAt == resource.data.revokedAt;
+    }
+
+    match /invitations/{invitationId} {
+      allow get: if signedIn()
+        && (resource.data.invitedBy == currentUid()
+          || isInvitationRecipient(resource.data)
+          || resource.data.respondedBy == currentUid());
+      allow list: if signedIn()
+        && (resource.data.invitedBy == currentUid()
+          || (resource.data.type == 'email' && isInvitationRecipient(resource.data))
+          || resource.data.respondedBy == currentUid());
+      allow create: if currentUserAllowsNormalWrites()
+        && listAllowsNormalWrites(request.resource.data.listId)
+        && validInvitation(request.resource.data, invitationId)
+        && isListOwner(request.resource.data.listId)
+        && request.resource.data.invitedBy == currentUid()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.expiresAt > request.time
+        && request.resource.data.respondedAt == null
+        && request.resource.data.respondedBy == null
+        && request.resource.data.revokedAt == null
+        && request.resource.data.revokedBy == null;
+      allow update: if currentUserAllowsNormalWrites()
+        && listAllowsNormalWrites(resource.data.listId)
+        && validInvitation(request.resource.data, invitationId)
+        && invitationIdentityUnchanged()
+        && (validInvitationAcceptance(invitationId)
+          || validInvitationDecline()
+          || validInvitationRevocation()
+          || validInvitationExpiration());
+      allow delete: if currentUserCanCleanup()
+        && ((resource.data.invitedBy == currentUid()
+            && (currentUserHasDeletionLock()
+              || !listExists(resource.data.listId)
+              || (isListOwner(resource.data.listId)
+                && get(listPath(resource.data.listId)).data.deletedAt is timestamp)))
+          || (resource.data.type == 'email'
+            && isInvitationRecipient(resource.data))
+          || resource.data.respondedBy == currentUid());
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
