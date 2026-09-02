@@ -25,6 +25,19 @@ describe('shared UI states', () => {
     expect(screen.getByText('Organize tudo o que você precisa.')).toBeInTheDocument();
   });
 
+  it('stacks page copy and actions instead of compressing them on mobile', () => {
+    renderWithUi(
+      <PageHeader
+        actions={<Button>Nova lista</Button>}
+        description="Organize compras, desejos, presentes e tudo o que importa."
+        title="Minhas listas"
+      />,
+    );
+
+    expect(getComputedStyle(screen.getByRole('banner')).flexDirection).toBe('column');
+    expect(screen.getByRole('button', { name: 'Nova lista' })).toBeVisible();
+  });
+
   it('keeps the primary action available in an empty state', () => {
     renderWithUi(
       <EmptyState

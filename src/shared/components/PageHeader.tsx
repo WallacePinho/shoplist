@@ -13,6 +13,7 @@ export function PageHeader({ actions, description, eyebrow, title }: PageHeaderP
     <Flex
       as="header"
       align={{ base: 'stretch', md: 'flex-end' }}
+      direction={{ base: 'column', md: 'row' }}
       gap="4"
       justify="space-between"
       mb={{ base: '6', md: '8' }}
