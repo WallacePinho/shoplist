@@ -10,6 +10,7 @@ ui-debug.log
 .env
 .env.*
 !.env.example
+!.env.docker
 android/.gradle/
 android/local.properties
 android/app/build/
